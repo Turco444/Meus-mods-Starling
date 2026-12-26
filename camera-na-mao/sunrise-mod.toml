@@ -1,0 +1,11 @@
+id = "camera_na_mao"
+name = "Câmera na Mão"
+version = "0.1.0"
+description = "Câmera de mão cinematográfica: balanço ao andar/correr, inclinação no strafe, respiração parado, inércia ao virar, impacto ao cair, tremida de dano/explosão e recuo do arco — cada efeito com liga/desliga e intensidade. Reimplementação original inspirada no Handycam (vercim, https://modrinth.com/mod/handycam). Só visual, do lado do cliente."
+license = "MIT"
+authors = ["Artur"]
+side = "client"
+
+[native]
+game = "26.3"
+sunrise = "814d486a73389a36d02a4e5b1e04e43edd13a439"

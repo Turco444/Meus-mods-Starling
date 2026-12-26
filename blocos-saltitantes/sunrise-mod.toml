@@ -1,0 +1,11 @@
+id = "blocos_saltitantes"
+name = "Blocos Saltitantes"
+version = "0.1.2"
+description = "Blocos saltitantes: ao colocar, o bloco GIRA e assenta (ou pop, ou cai quicando); minerando ele incha, treme ou balanca a cada golpe; ao quebrar, amassa e estoura em lascas ou gira e some. Chips, faiscas e efeito ao colocar. Reimplementacao original inspirada em Snappy Blocks, de Profet, sem codigo nem assets do original. So visual."
+license = "MIT"
+authors = ["Artur"]
+side = "both"
+
+[native]
+game = "26.3"
+sunrise = "814d486a73389a36d02a4e5b1e04e43edd13a439"
