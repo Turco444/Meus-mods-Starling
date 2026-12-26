@@ -1,7 +1,7 @@
 id = "blocos_saltitantes"
 name = "Blocos Saltitantes"
-version = "0.1.2"
-description = "Blocos saltitantes: ao colocar, o bloco GIRA e assenta (ou pop, ou cai quicando); minerando ele incha, treme ou balanca a cada golpe; ao quebrar, amassa e estoura em lascas ou gira e some. Chips, faiscas e efeito ao colocar. Reimplementacao original inspirada em Snappy Blocks, de Profet, sem codigo nem assets do original. So visual."
+version = "1.0.0"
+description = "Blocos saltitantes: ao colocar, o bloco GIRA e assenta (ou pop, ou cai quicando); minerando ele incha, treme ou balanca a cada golpe; ao quebrar, amassa e estoura em lascas ou gira e some. Chips, faiscas e efeito ao colocar, com estilo de particulas Pixelada, Cartoon (fogo cartoon pequeno na base do bloco, fumaca saindo de baixo ao assentar) ou Anime (shock eletrico azul pequeno na base) — nesses dois estilos nao sai particula solta do jogo, so a animacao desenhada e, ao quebrar, as lascas cubicas 3D do proprio bloco. Reimplementacao original inspirada em Snappy Blocks, de Profet, sem codigo nem assets do original. So visual."
 license = "MIT"
 authors = ["Artur"]
 side = "both"

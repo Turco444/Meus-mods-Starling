@@ -14,6 +14,16 @@
 //!   Twirl (gira encolhendo e some), com chips do material e faíscas
 //!   brancas; poucas faíscas também ao minerar.
 //! - Efeito ao colocar: Bits, Poof, Shockwave ou Explosion, com força.
+//! - Estilo das partículas: Pixelada (lascas quadradas do material,
+//!   padrão), Cartoon (fogo cartoon animado por quadros, contido na
+//!   base do bloco) ou Anime (shock elétrico azul animado por quadros,
+//!   contido na base) — opção nas configurações. Nos estilos Cartoon e
+//!   Anime NÃO sai partícula solta do jogo: só a animação desenhada,
+//!   achatada embaixo do bloco (fumaça saindo de baixo quando ele
+//!   cai/assenta), sem cobrir o giro — e, ao quebrar, as lascas
+//!   cúbicas 3D do próprio bloco junto dela. Os quadros são
+//!   formas billboard desenhadas por código nosso (a API não aceita
+//!   sprite customizado de partícula), sempre de frente para a câmera.
 //! - Presets Off/Calm/Default/Lively, intensidade 50–150%, movimento
 //!   reduzido (menor, sem hit-stop, sem saltinho), velocidades e forças.
 //! - Drops: um fantasma discreto de poeira marca o saltinho do item que
@@ -44,7 +54,8 @@ use mod_api::{
     ClientTickPostEvent, CrosshairTarget, Hooks, ItemSpawnEvent, LevelHost, LightCoords, LightLayer,
     ModelInstance, ModelRef, Overlay, ParticleKey, ParticleOptions, Registrar,
     RegistrationContext, SectionVisibility, SectionVisibilityEvent, ServerHost, SettingKey,
-    SettingSpec, SoundPlay, SoundSource, SubmitCustomGeometryEvent,
+    SettingSpec, SoundPlay, SoundSource, SubmitCustomGeometryEvent, WorldDepth, WorldLine,
+    WorldQuad,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -95,6 +106,13 @@ enum PlaceFx {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ParticleStyle {
+    Pixel,
+    Cartoon,
+    Anime,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DropStyle {
     Hop,
     Slime,
@@ -129,6 +147,7 @@ struct Config {
     place_fx: PlaceFx,
     place_fx_strength: f32,
     cubic: bool,
+    particle_style: ParticleStyle,
     drops: bool,
     drop_style: DropStyle,
     sound: bool,
@@ -157,6 +176,7 @@ impl Default for Config {
             place_fx: PlaceFx::Bits,
             place_fx_strength: 1.0,
             cubic: true,
+            particle_style: ParticleStyle::Pixel,
             drops: true,
             drop_style: DropStyle::Hop,
             sound: true,
@@ -214,6 +234,7 @@ struct Keys {
     place_fx: Option<SettingKey>,
     place_fx_strength: Option<SettingKey>,
     cubic: Option<SettingKey>,
+    particle_style: Option<SettingKey>,
     drops: Option<SettingKey>,
     drop_style: Option<SettingKey>,
     sound: Option<SettingKey>,
@@ -264,7 +285,19 @@ struct Ghost {
 struct Delayed {
     at_ms: u64,
     pos: [f64; 3],
-    kind: u8, // 0 = anel, 1 = poeira de pouso, 2 = faíscas de minerar
+    kind: u8, // 0 = anel, 1 = poeira de pouso, 2 = golpe de minerar
+    seed: u64,
+}
+
+/// Explosão animada por quadros (Cartoon fogo / Anime shock azul):
+/// formas billboard desenhadas no render, de frente para a câmera.
+#[derive(Clone, Copy)]
+struct Burst {
+    center: [f64; 3],
+    start_ms: u64,
+    style: ParticleStyle,
+    scale: f32,
+    dur_ms: f32,
     seed: u64,
 }
 
@@ -274,6 +307,7 @@ struct Inner {
     anims: Vec<Anim>,
     mining: Vec<Mining>,
     ghosts: Vec<Ghost>,
+    bursts: Vec<Burst>,
     delayed: Vec<Delayed>,
     models: HashMap<BlockState, (Option<ModelRef>, i32)>,
     dimension: String,
@@ -1027,6 +1061,11 @@ fn read_config(keys: &Keys, host: &dyn ClientHost) -> Config {
         },
         place_fx_strength: range(keys.place_fx_strength, d.place_fx_strength, 0.5, 2.0),
         cubic: toggle(keys.cubic, d.cubic),
+        particle_style: match choice(keys.particle_style, 0) {
+            1 => ParticleStyle::Cartoon,
+            2 => ParticleStyle::Anime,
+            _ => ParticleStyle::Pixel,
+        },
         drops: toggle(keys.drops, d.drops),
         drop_style: match choice(keys.drop_style, 0) {
             1 => DropStyle::Slime,
@@ -1108,6 +1147,7 @@ impl Hooks for Mod {
         );
         let place_fx_strength = range(r, "place_fx_strength", 0.5, 2.0, 0.1, f(d.place_fx_strength));
         let cubic = toggle(r, "cubic", d.cubic);
+        let particle_style = choice(r, "particle_style", &["pixel", "cartoon", "anime"], 0);
         let drops = toggle(r, "drops", d.drops);
         let drop_style = choice(r, "drop_style", &["hop", "slime", "tumble"], 0);
         let sound = toggle(r, "sound", d.sound);
@@ -1162,6 +1202,7 @@ impl Hooks for Mod {
             place_fx,
             place_fx_strength,
             cubic,
+            particle_style,
             drops,
             drop_style,
             sound,
@@ -1443,26 +1484,61 @@ impl Hooks for Mod {
                 .with_pitch(pitch);
                 host.play_local_sound(&sound, 0);
             }
+            // Cartoon/Anime: a explosão é a animação em quadros
+            // desenhada no render (sem partículas soltas do jogo).
+            if config.particle_style != ParticleStyle::Pixel {
+                let fx_off = anim.kind == Kind::Place && config.place_fx == PlaceFx::Off;
+                if !fx_off {
+                    // Meio-termo (v0.1.7): maior que a v0.1.6 discreta
+                    // demais, bem menor que a v0.1.5 gigante — mora na
+                    // base e nunca cobre o giro/queda.
+                    let base = match anim.kind {
+                        Kind::Place => match config.place_fx {
+                            PlaceFx::Poof => 0.7,
+                            PlaceFx::Explosion => 1.15,
+                            PlaceFx::Shockwave => 1.0,
+                            _ => 0.88,
+                        },
+                        Kind::Break => 1.0 * config.break_strength,
+                    };
+                    let mut inner = self.lock();
+                    if inner.bursts.len() >= 16 {
+                        inner.bursts.remove(0);
+                    }
+                    inner.bursts.push(Burst {
+                        center,
+                        start_ms: now,
+                        style: config.particle_style,
+                        scale: base * config.amp() * config.place_fx_strength.max(0.5),
+                        dur_ms: if anim.kind == Kind::Break { 820.0 } else { 680.0 },
+                        seed: anim.seed,
+                    });
+                }
+            }
             match anim.kind {
                 Kind::Place => emit_place_fx(host, &keys, &config, &anim, now, &mut self.lock().delayed),
                 Kind::Break => {
-                    if config.chips {
-                        let n = (26.0 * config.break_strength * config.amp()).round() as usize;
-                        emit_chips(host, &keys, anim.state, anim.pos, anim.seed, n.clamp(6, 44));
-                    }
-                    if config.sparks {
-                        emit_sparks(host, &keys, center, anim.seed, 10);
-                    }
-                    // Poeira do pouso das lascas cúbicas.
-                    if config.cubic {
-                        let mut inner = self.lock();
-                        if inner.delayed.len() < 32 {
-                            inner.delayed.push(Delayed {
-                                at_ms: now + (config.break_ms() * 0.8) as u64,
-                                pos: [center[0], center[1] - 0.45, center[2]],
-                                kind: 1,
-                                seed: anim.seed,
-                            });
+                    // Cartoon/Anime: SÓ a animação em quadros na base;
+                    // nenhuma partícula solta do jogo (v0.1.6).
+                    if config.particle_style == ParticleStyle::Pixel {
+                        if config.chips {
+                            let n = (26.0 * config.break_strength * config.amp()).round() as usize;
+                            emit_chips(host, &keys, anim.state, anim.pos, anim.seed, n.clamp(6, 44), config.particle_style);
+                        }
+                        if config.sparks {
+                            emit_sparks(host, &keys, center, anim.seed, 10, config.particle_style);
+                        }
+                        // Poeira do pouso das lascas cúbicas.
+                        if config.cubic {
+                            let mut inner = self.lock();
+                            if inner.delayed.len() < 32 {
+                                inner.delayed.push(Delayed {
+                                    at_ms: now + (config.break_ms() * 0.8) as u64,
+                                    pos: [center[0], center[1] - 0.45, center[2]],
+                                    kind: 1,
+                                    seed: anim.seed,
+                                });
+                            }
                         }
                     }
                 }
@@ -1486,14 +1562,35 @@ impl Hooks for Mod {
             if dist(d.pos, camera.position) > MAX_DIST {
                 continue;
             }
+            // Emissões soltas adiadas só existem no estilo Pixelada;
+            // em Cartoon/Anime nada de partícula do jogo (v0.1.6).
             match d.kind {
-                0 => emit_ring(host, &keys, d.pos, 0.95, 18),
-                1 => emit_landing_dust(host, &keys, d.pos, d.seed),
-                _ => emit_sparks(host, &keys, d.pos, d.seed, 3),
+                0 | 1 if config.particle_style != ParticleStyle::Pixel => {}
+                0 => emit_ring(host, &keys, d.pos, 0.95, 18, config.particle_style),
+                1 => emit_landing_dust(host, &keys, d.pos, d.seed, config.particle_style),
+                _ => {
+                    if config.particle_style == ParticleStyle::Pixel {
+                        emit_sparks(host, &keys, d.pos, d.seed, 3, config.particle_style);
+                    } else {
+                        let mut inner = self.lock();
+                        if inner.bursts.len() >= 16 {
+                            inner.bursts.remove(0);
+                        }
+                        inner.bursts.push(Burst {
+                            center: d.pos,
+                            start_ms: now,
+                            style: config.particle_style,
+                            scale: 0.44 * config.amp(),
+                            dur_ms: 380.0,
+                            seed: d.seed,
+                        });
+                    }
+                }
             }
         }
         // Fantasma dos drops: poeira no arco do saltinho + pouso.
-        if config.drops {
+        // Só no Pixelada — Cartoon/Anime não emitem partícula solta.
+        if config.drops && config.particle_style == ParticleStyle::Pixel {
             let ghosts: Vec<Ghost> = {
                 let mut inner = self.lock();
                 for g in &mut inner.ghosts {
@@ -1523,7 +1620,7 @@ impl Hooks for Mod {
                     [0.0, 0.01, 0.0],
                 );
                 if t > 0.92 {
-                    emit_landing_dust(host, &keys, [g.pos[0], g.pos[1] + 0.05, g.pos[2]], g.seed);
+                    emit_landing_dust(host, &keys, [g.pos[0], g.pos[1] + 0.05, g.pos[2]], g.seed, config.particle_style);
                 }
             }
             // Marca pousados para não repetir a poeira todo tick.
@@ -1614,9 +1711,17 @@ impl Mod {
             self.lock().mining = list.clone();
             list
         };
-        if anims.is_empty() && mining.is_empty() {
+        let bursts: Vec<Burst> = {
+            let mut inner = self.lock();
+            inner
+                .bursts
+                .retain(|b| (now.saturating_sub(b.start_ms) as f32) < b.dur_ms);
+            inner.bursts.clone()
+        };
+        if anims.is_empty() && mining.is_empty() && bursts.is_empty() {
             return;
         }
+        draw_bursts(event, &bursts, cam, now, calm);
 
         struct Job {
             pos: [i32; 3],
@@ -1731,7 +1836,10 @@ impl Mod {
             };
             push_piece(&mut jobs, anim.pos, anim.state, pose, partner);
             if anim.kind == Kind::Break && config.cubic {
-                // Lascas cúbicas 3D saltando e tombando (estilo do drop).
+                // Lascas cúbicas 3D do próprio bloco (modelo
+                // texturizado) saltando e tombando — em TODOS os
+                // estilos: no Cartoon/Anime elas acompanham a
+                // animação desenhada, sem partícula solta do jogo.
                 let t = (age / config.break_ms()).clamp(0.0, 1.0);
                 for index in 0..FRAGMENTS {
                     let frag = fragment(anim.seed, index, t, config.drop_style);
@@ -1887,6 +1995,303 @@ impl Mod {
 }
 
 
+// ---------------------------------------------------------------------------
+// Explosões em quadros (Cartoon fogo / Anime shock azul), formas
+// billboard originais desenhadas por código — sem sprite customizado
+// na API, o desenho próprio é a rota que parece as referências.
+// ---------------------------------------------------------------------------
+
+fn argb(alpha: f32, rgb: u32) -> u32 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (a << 24) | (rgb & 0x00FF_FFFF)
+}
+
+/// Escala e opacidade do quadro em t (0..1): cresce rápido, segura,
+/// dissipa até zero no fim — nunca some de repente.
+/// Tamanho base do desenho na base (v0.1.6: 0,72 — discreto demais
+/// no vídeo do Artur; v0.1.7: 0,86, meio-termo sem cobrir o giro).
+const BURST_SIZE: f32 = 0.86;
+/// Achatamento vertical do desenho na base (v0.1.6: 0,55).
+const BURST_FLAT: f32 = 0.60;
+
+fn burst_envelope(t: f32) -> (f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    let scale = 0.35 + 0.65 * ease_out_cubic((t / 0.55).clamp(0.0, 1.0));
+    let alpha = if t < 0.55 {
+        1.0
+    } else {
+        1.0 - smoothstep((t - 0.55) / 0.45)
+    };
+    (scale, alpha.clamp(0.0, 1.0))
+}
+
+struct Billboard {
+    center: [f64; 3],
+    right: [f64; 3],
+    up: [f64; 3],
+}
+
+impl Billboard {
+    fn at(&self, x: f32, y: f32) -> [f64; 3] {
+        [
+            self.center[0] + self.right[0] * f64::from(x) + self.up[0] * f64::from(y),
+            self.center[1] + self.right[1] * f64::from(x) + self.up[1] * f64::from(y),
+            self.center[2] + self.right[2] * f64::from(x) + self.up[2] * f64::from(y),
+        ]
+    }
+    /// Polígono convexo 2D como leque de triângulos (quad degenerado).
+    fn poly(&self, quads: &mut Vec<WorldQuad>, pts: &[(f32, f32)], color: u32) {
+        if pts.len() < 3 {
+            return;
+        }
+        let c = self.at(0.0, 0.0);
+        for i in 0..pts.len() {
+            let a = self.at(pts[i].0, pts[i].1);
+            let b = self.at(pts[(i + 1) % pts.len()].0, pts[(i + 1) % pts.len()].1);
+            quads.push(WorldQuad::new([c, a, b, b], color, WorldDepth::Tested));
+        }
+    }
+    /// Mancha arredondada irregular (nuvem/bola de fogo), determinística.
+    fn blob(
+        &self,
+        quads: &mut Vec<WorldQuad>,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        seed: u64,
+        wobble: f32,
+        color: u32,
+    ) {
+        let n = 14;
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            let phase = rand01(seed, 3) * std::f32::consts::TAU;
+            let rr = r
+                * (1.0
+                    + wobble * 0.55 * (a * 3.0 + phase).sin()
+                    + wobble * 0.30 * (a * 5.0 + phase * 1.7).sin());
+            pts.push((cx + rr * a.cos(), cy + rr * a.sin() * 0.92));
+        }
+        // Leque a partir do centro da mancha, não do centro do billboard.
+        let c = self.at(cx, cy);
+        for i in 0..n {
+            let a = self.at(pts[i].0, pts[i].1);
+            let b = self.at(pts[(i + 1) % n].0, pts[(i + 1) % n].1);
+            quads.push(WorldQuad::new([c, a, b, b], color, WorldDepth::Tested));
+        }
+    }
+    /// Estrela de impacto com pontas, centrada em (cx, cy).
+    fn star(&self, quads: &mut Vec<WorldQuad>, cx: f32, cy: f32, r: f32, spikes: usize, rot: f32, color: u32) {
+        let mut pts = Vec::with_capacity(spikes * 2);
+        for i in 0..spikes * 2 {
+            let a = rot + i as f32 / (spikes * 2) as f32 * std::f32::consts::TAU;
+            let rr = if i % 2 == 0 { r } else { r * 0.42 };
+            pts.push((cx + rr * a.cos(), cy + rr * a.sin() * 0.6));
+        }
+        // Leque a partir do centro da estrela.
+        let c = self.at(cx, cy);
+        for i in 0..pts.len() {
+            let a = self.at(pts[i].0, pts[i].1);
+            let b = self.at(pts[(i + 1) % pts.len()].0, pts[(i + 1) % pts.len()].1);
+            quads.push(WorldQuad::new([c, a, b, b], color, WorldDepth::Tested));
+        }
+    }
+    /// Chama em gota subindo.
+    fn flame(&self, quads: &mut Vec<WorldQuad>, cx: f32, base: f32, w: f32, h: f32, lean: f32, color: u32) {
+        let pts = [
+            (cx - w, base),
+            (cx - w * 0.55, base + h * 0.45),
+            (cx + lean, base + h),
+            (cx + w * 0.55, base + h * 0.45),
+            (cx + w, base),
+            (cx, base - h * 0.12),
+        ];
+        self.poly(quads, &pts, color);
+    }
+}
+
+fn draw_bursts(
+    event: &mut SubmitCustomGeometryEvent<'_>,
+    bursts: &[Burst],
+    cam: [f64; 3],
+    now: u64,
+    calm: bool,
+) {
+    let mut quads: Vec<WorldQuad> = Vec::new();
+    let mut lines: Vec<WorldLine> = Vec::new();
+    for burst in bursts {
+        if dist(burst.center, cam) > MAX_DIST {
+            continue;
+        }
+        let t = (now.saturating_sub(burst.start_ms) as f32 / burst.dur_ms).clamp(0.0, 1.0);
+        let (grow, alpha) = burst_envelope(t);
+        if alpha <= 0.01 {
+            continue;
+        }
+        // Base billboard: de frente para a câmera, um fio à frente do
+        // bloco para a explosão não nascer dentro dele.
+        let mut dir = [
+            cam[0] - burst.center[0],
+            cam[1] - burst.center[1],
+            cam[2] - burst.center[2],
+        ];
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(0.001);
+        dir = [dir[0] / len, dir[1] / len, dir[2] / len];
+        let mut right = [-dir[2], 0.0, dir[0]];
+        let rl = (right[0] * right[0] + right[2] * right[2]).sqrt();
+        if rl < 0.05 {
+            right = [1.0, 0.0, 0.0];
+        } else {
+            right = [right[0] / rl, 0.0, right[2] / rl];
+        }
+        let up = [
+            dir[1] * right[2] - dir[2] * right[1],
+            dir[2] * right[0] - dir[0] * right[2],
+            dir[0] * right[1] - dir[1] * right[0],
+        ];
+        // v0.1.7: efeito achatado e ancorado na BASE do bloco —
+        // fumaça saindo de baixo quando ele cai/assenta, sem cobrir
+        // o giro, mas ~40% maior que a v0.1.6 (discreta demais no
+        // vídeo dele): largura ~1,9 bloco no pico ao colocar,
+        // altura ~0,5. Opacidades reforçadas para ler sobre grama.
+        let size = BURST_SIZE * burst.scale * grow * if calm { 0.8 } else { 1.0 };
+        let flat = size * BURST_FLAT;
+        let bb = Billboard {
+            center: [
+                burst.center[0] + dir[0] * 0.16,
+                burst.center[1] - 0.48,
+                burst.center[2] + dir[2] * 0.16,
+            ],
+            right: [right[0] * f64::from(size), right[1] * f64::from(size), right[2] * f64::from(size)],
+            up: [up[0] * f64::from(flat), up[1] * f64::from(flat), up[2] * f64::from(flat)],
+        };
+        match burst.style {
+            ParticleStyle::Cartoon => draw_cartoon_fire(&bb, &mut quads, t, alpha, burst.seed),
+            ParticleStyle::Anime => {
+                draw_anime_shock(&bb, &mut quads, &mut lines, t, alpha, burst.seed)
+            }
+            ParticleStyle::Pixel => {}
+        }
+    }
+    if !quads.is_empty() {
+        let _ = event.draw.quads(&quads);
+    }
+    if !lines.is_empty() {
+        let _ = event.draw.lines(&lines);
+    }
+}
+
+/// Cartoon (v0.1.6): fogo contido na BASE do bloco — impacto baixo,
+/// bola de fogo achatada e nuvem de fumaça expandindo para os lados
+/// rente ao chão, como poeira saindo de baixo quando o bloco assenta.
+/// Coordenadas locais: x -1,2..1,2, y 0..~0,9 (achatado no billboard).
+fn draw_cartoon_fire(bb: &Billboard, quads: &mut Vec<WorldQuad>, t: f32, alpha: f32, seed: u64) {
+    // Impacto baixo e curto, rente à base.
+    if t < 0.25 {
+        let a = alpha * (1.0 - t / 0.25) * 0.85;
+        bb.star(quads, 0.0, 0.16, 0.55, 9, rand01(seed, 1) * 0.6, argb(a, 0xFF7A1A));
+        bb.star(quads, 0.0, 0.18, 0.36, 9, 0.35 + rand01(seed, 1) * 0.6, argb(a, 0xFFC21F));
+    }
+    // Bola de fogo achatada abraçando a base.
+    if (0.08..0.58).contains(&t) {
+        let local = ((t - 0.08) / 0.50).clamp(0.0, 1.0);
+        let a = alpha * (1.0 - smoothstep((local - 0.65) / 0.35)) * 0.97;
+        let widen = 0.55 + local * 0.55;
+        for (cx, r, rgb) in [
+            (-widen, 0.30, 0xF2541B),
+            (widen, 0.30, 0xF2541B),
+            (-widen * 0.55, 0.36, 0xFF7A1A),
+            (widen * 0.55, 0.36, 0xFF7A1A),
+            (0.0, 0.40, 0xFFA51F),
+        ] {
+            bb.blob(quads, cx, 0.16, r, seed ^ (cx * 100.0) as i64 as u64, 0.22, argb(a, rgb));
+        }
+        bb.blob(quads, 0.0, 0.22, 0.24, seed ^ 0xC3, 0.18, argb(a, 0xFFD23F));
+        bb.blob(quads, 0.0, 0.26, 0.13, seed ^ 0xD4, 0.15, argb(a, 0xFFF3C4));
+        // Lambidas de chama curtas nas laterais da base.
+        for side in [-1.0_f32, 1.0] {
+            let x = side * (0.42 + local * 0.35);
+            bb.flame(quads, x, 0.02, 0.13, 0.42, side * 0.18, argb(a * 0.9, 0xFF7A1A));
+            bb.flame(quads, x, 0.04, 0.07, 0.28, side * 0.12, argb(a, 0xFFD23F));
+        }
+    }
+    // Fumaça saindo de baixo: baforadas que expandem para os lados
+    // rente ao chão e dissipam, sem subir na frente do bloco.
+    if t > 0.30 {
+        let local = ((t - 0.30) / 0.70).clamp(0.0, 1.0);
+        for i in 0..8 {
+            let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+            let row = (i / 2) as f32;
+            let out = 0.28 + local * (0.55 + row * 0.16) + rand01(seed, i as u32) * 0.12;
+            let cx = side * out;
+            let cy = 0.08 + row * 0.10 + local * 0.14;
+            let r = 0.17 + local * 0.14 + rand01(seed ^ 0xF6, i as u32) * 0.06;
+            let rgb = if local < 0.35 {
+                if i % 4 < 2 { 0xFF8A3D } else { 0xFFF1E0 }
+            } else if local < 0.7 {
+                if i % 2 == 0 { 0xF5E9DC } else { 0xD8D2CC }
+            } else {
+                0xC9C4BE
+            };
+            bb.blob(quads, cx, cy, r, seed ^ (i as u64 * 7919), 0.30, argb(alpha * 0.96, rgb));
+        }
+    }
+}
+
+/// Anime (v0.1.6): shock elétrico azul contido na BASE — núcleo baixo
+/// e pequeno, raios quase horizontais rente ao chão, fumaça cinza
+/// expandindo para os lados e chamas azuis curtas na base.
+fn draw_anime_shock(
+    bb: &Billboard,
+    quads: &mut Vec<WorldQuad>,
+    lines: &mut Vec<WorldLine>,
+    t: f32,
+    alpha: f32,
+    seed: u64,
+) {
+    // Fumaça cinza expandindo para os lados, rente ao chão.
+    for i in 0..8 {
+        let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+        let row = (i / 2) as f32;
+        let out = 0.30 + t * (0.55 + row * 0.15) + rand01(seed, i as u32) * 0.10;
+        let cx = side * out;
+        let cy = 0.08 + row * 0.11 + t * 0.12;
+        let r = 0.18 + t * 0.12 + rand01(seed ^ 0x51, i as u32) * 0.06;
+        let rgb = if i % 2 == 0 { 0x5A5F6B } else { 0x767C89 };
+        bb.blob(quads, cx, cy, r, seed ^ (i as u64 * 104729), 0.28, argb(alpha * 0.92, rgb));
+    }
+    // Chamas azuis curtas subindo da base, nas laterais.
+    if t < 0.85 {
+        let a = alpha * (1.0 - smoothstep((t - 0.6) / 0.25));
+        for i in 0..5 {
+            let x = -0.62 + i as f32 * 0.31 + (rand01(seed ^ 0x62, i as u32) - 0.5) * 0.10;
+            let h = (0.34 + rand01(seed ^ 0x73, i as u32) * 0.30) * (0.6 + t * 0.8);
+            let lean = x.signum() * 0.16;
+            bb.flame(quads, x, 0.0, 0.12, h, lean, argb(a * 0.9, 0x1E9BFF));
+            bb.flame(quads, x, 0.02, 0.07, h * 0.68, lean * 0.7, argb(a, 0x7FE3FF));
+        }
+    }
+    // Raios pontudos quase horizontais, expandindo rente ao chão.
+    let reach = 0.30 + ease_out_cubic((t / 0.6).clamp(0.0, 1.0)) * 0.85;
+    for i in 0..8 {
+        let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+        let lift = -0.08 + (i / 2) as f32 * 0.16 + rand01(seed ^ 0x95, i as u32) * 0.08;
+        let kink = (rand01(seed ^ 0xA6, i as u32) - 0.5) * 0.22;
+        let p0 = bb.at(side * 0.10, 0.14);
+        let p1 = bb.at(side * reach * 0.55, 0.14 + lift * 0.5 + kink);
+        let p2 = bb.at(side * reach, 0.10 + lift);
+        let color = argb(alpha, if i % 3 == 0 { 0xBFF2FF } else { 0x2EC5FF });
+        lines.push(WorldLine::new(p0, p1, color, 2.4, WorldDepth::Tested));
+        lines.push(WorldLine::new(p1, p2, color, 1.7, WorldDepth::Tested));
+    }
+    // Núcleo brilhante baixo e pequeno, pulsante.
+    let pulse = 1.0 + 0.18 * (t * 22.0).sin();
+    bb.blob(quads, 0.0, 0.14, 0.22 * pulse, seed ^ 0xB7, 0.16, argb(alpha, 0x2EC5FF));
+    bb.blob(quads, 0.0, 0.16, 0.13 * pulse, seed ^ 0xC8, 0.14, argb(alpha, 0x9BEBFF));
+    bb.blob(quads, 0.0, 0.17, 0.07 * pulse, seed ^ 0xD9, 0.12, argb(alpha, 0xFFFFFF));
+}
+
 struct Fragment {
     center: [f32; 3],
     scale: f32,
@@ -1941,7 +2346,12 @@ fn emit_chips(
     pos: [i32; 3],
     seed: u64,
     count: usize,
+    style: ParticleStyle,
 ) {
+    // Cartoon/Anime nunca emitem partícula solta (v0.1.6).
+    if style != ParticleStyle::Pixel {
+        return;
+    }
     let sprite = host
         .block_sprites(&[state])
         .into_iter()
@@ -2009,7 +2419,10 @@ fn chip_spawn(seed: u64, index: usize, center: [f64; 3]) -> ([f64; 3], [f64; 3])
     (at, velocity)
 }
 
-fn emit_sparks(host: &mut dyn ClientHost, keys: &Keys, center: [f64; 3], seed: u64, count: usize) {
+fn emit_sparks(host: &mut dyn ClientHost, keys: &Keys, center: [f64; 3], seed: u64, count: usize, style: ParticleStyle) {
+    if style != ParticleStyle::Pixel {
+        return;
+    }
     // Faíscas brancas (end_rod) + um fio de poeira branca de fallback.
     let spark = ParticleOptions::simple(keys.spark_particle);
     let dust = ParticleOptions::dust(keys.dust_particle, [1.0, 1.0, 1.0], 0.6);
@@ -2022,7 +2435,10 @@ fn emit_sparks(host: &mut dyn ClientHost, keys: &Keys, center: [f64; 3], seed: u
     }
 }
 
-fn emit_ring(host: &mut dyn ClientHost, keys: &Keys, center: [f64; 3], radius: f64, count: usize) {
+fn emit_ring(host: &mut dyn ClientHost, keys: &Keys, center: [f64; 3], radius: f64, count: usize, style: ParticleStyle) {
+    if style != ParticleStyle::Pixel {
+        return;
+    }
     let dust = ParticleOptions::dust(keys.dust_particle, [1.0, 0.92, 0.75], 1.0);
     for i in 0..count {
         let a = std::f64::consts::TAU * i as f64 / count as f64;
@@ -2035,7 +2451,10 @@ fn emit_ring(host: &mut dyn ClientHost, keys: &Keys, center: [f64; 3], radius: f
     }
 }
 
-fn emit_landing_dust(host: &mut dyn ClientHost, keys: &Keys, pos: [f64; 3], seed: u64) {
+fn emit_landing_dust(host: &mut dyn ClientHost, keys: &Keys, pos: [f64; 3], seed: u64, style: ParticleStyle) {
+    if style != ParticleStyle::Pixel {
+        return;
+    }
     let dust = ParticleOptions::dust(keys.dust_particle, [0.85, 0.8, 0.7], 0.9);
     for i in 0..8 {
         let h = hash64(seed ^ (i as u64).wrapping_mul(0x1234_5678_9ABC_DEF0));
@@ -2062,12 +2481,15 @@ fn emit_place_fx(
         f64::from(anim.pos[2]) + 0.5,
     ];
     let strength = config.place_fx_strength * config.amp();
+    if config.particle_style != ParticleStyle::Pixel {
+        return; // Cartoon/Anime: animação em quadros no render.
+    }
     match config.place_fx {
         PlaceFx::Off => {}
         PlaceFx::Bits => {
             if config.chips {
                 let n = (12.0 * strength).round() as usize;
-                emit_chips(host, keys, anim.state, anim.pos, anim.seed, n.clamp(4, 28));
+                emit_chips(host, keys, anim.state, anim.pos, anim.seed, n.clamp(4, 28), config.particle_style);
             }
         }
         PlaceFx::Poof => {
@@ -2079,7 +2501,7 @@ fn emit_place_fx(
             }
         }
         PlaceFx::Shockwave => {
-            emit_ring(host, keys, center, 0.55, 14);
+            emit_ring(host, keys, center, 0.55, 14, config.particle_style);
             if delayed.len() < 32 {
                 delayed.push(Delayed {
                     at_ms: now + 110,
@@ -2092,12 +2514,12 @@ fn emit_place_fx(
         PlaceFx::Explosion => {
             if config.chips {
                 let n = (30.0 * strength).round() as usize;
-                emit_chips(host, keys, anim.state, anim.pos, anim.seed, n.clamp(10, 48));
+                emit_chips(host, keys, anim.state, anim.pos, anim.seed, n.clamp(10, 48), config.particle_style);
             }
             if config.sparks {
-                emit_sparks(host, keys, center, anim.seed, 12);
+                emit_sparks(host, keys, center, anim.seed, 12, config.particle_style);
             }
-            emit_ring(host, keys, center, 0.7, 16);
+            emit_ring(host, keys, center, 0.7, 16, config.particle_style);
         }
     }
 }
@@ -2125,6 +2547,23 @@ mod tests {
                     assert!((near.sx - 1.0).abs() < 0.05, "{style:?} sx {}", near.sx);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn burst_frames_grow_and_dissipate_to_zero() {
+        let (s0, a0) = burst_envelope(0.0);
+        let (s1, a1) = burst_envelope(0.5);
+        let (_s2, a2) = burst_envelope(1.0);
+        assert!(s1 > s0, "quadro cresce: {s0} -> {s1}");
+        assert!(approx(a0, 1.0) && approx(a1, 1.0));
+        assert!(approx(a2, 0.0), "dissipa até zero, sem sumir de repente");
+        // Opacidade nunca sobe depois de começar a dissipar.
+        let mut prev = 1.0;
+        for i in 55..=100 {
+            let (_, a) = burst_envelope(i as f32 / 100.0);
+            assert!(a <= prev + 1e-4);
+            prev = a;
         }
     }
 
@@ -2312,6 +2751,24 @@ mod tests {
         // Twirl assenta exato, sem giro residual.
         let end = place_pose(1.0, PlaceStyle::Twirl, 1.0, false);
         assert!(approx(end.yaw, 0.0) && approx(end.sx, 1.0) && approx(end.off[1], 0.0));
+    }
+
+    #[test]
+    fn burst_stays_small_at_the_block_base() {
+        // v0.1.7: meio-termo — maior que a v0.1.6 discreta demais
+        // (0,72 × escala 0,7 ao colocar), sem voltar à v0.1.5
+        // gigante: altura na base em torno de meio bloco, largura
+        // abaixo de 2 blocos, bloco girando sempre visível.
+        let (peak, _) = burst_envelope(0.55);
+        assert!(peak <= 1.0, "peak {peak}");
+        let size = BURST_SIZE * 0.88 * peak; // escala padrão ao colocar
+        let height = size * BURST_FLAT;
+        assert!(height > 0.35 && height < 0.6, "height {height}");
+        assert!(size * 2.4 < 2.0, "largura {}", size * 2.4);
+        // Ao quebrar (escala 1,0) cresce um pouco mais, ainda contido.
+        let break_height = BURST_SIZE * 1.0 * peak * BURST_FLAT;
+        assert!(break_height < 0.65, "break height {break_height}");
+        assert_eq!(Config::default().particle_style, ParticleStyle::Pixel);
     }
 
     #[test]
