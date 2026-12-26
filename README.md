@@ -7,7 +7,7 @@ arm64-v8a). Código e assets próprios, escritos para a API do Starling.
 
 | Mod | Versão | O que faz |
 | --- | --- | --- |
-| [Blocos Saltitantes](blocos-saltitantes/) | v1.0.0 | Ao colocar, o bloco gira uma volta inteira e assenta (Twirl); minerando pulsa/treme e ao quebrar estoura em lascas 3D. Três estilos de partículas: Pixelada, Cartoon (fogo cartoon na base) e Anime (shock elétrico azul). |
+| [Blocos Saltitantes](blocos-saltitantes/) | v1.0.2 | Ao colocar, o bloco gira uma volta inteira e assenta (Twirl); minerando fica um bloco só com as rachaduras e mini-efeito na base (correção da duplicação no sobrevivência) e ao quebrar estoura em lascas 3D. Três estilos de partículas: Pixelada, Cartoon (fogo cartoon na base) e Anime (shock elétrico azul). |
 | [Zoom Cinematográfico](zoom-cinematografico/) | v0.1.0 | Zoom estilo câmera profissional: segure para aproximar com lâminas de íris fechando, vinheta, marcas de foco e leitura da ampliação. |
 | [Câmera na Mão](camera-na-mao/) | v0.1.0 | Câmera como segurada na mão: respiração, balanço ao andar, tranco ao pular/cair e outros efeitos, cada um com liga/desliga e intensidade. |
 

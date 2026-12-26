@@ -8,8 +8,14 @@
 //! - Ao colocar: Twirl (o bloco GIRA uma volta e assenta, com overshoot,
 //!   saltinho e hit-stop; é o padrão), Pop (surge com overshoot) ou Drop
 //!   (cai de cima e quica amassando).
-//! - Minerando: Pulse (incha a cada golpe), Shake (treme a cada golpe) ou
-//!   Wobble (balança em loop), guiado pelo `client_break_progress` do jogo.
+//! - Minerando: o bloco REAL fica sozinho, com as rachaduras do jogo;
+//!   só um mini-efeito do estilo escolhido sai na base a cada golpe.
+//!   (Pulse/Shake/Wobble deformavam uma cópia sobre o bloco real no
+//!   survival — dois blocos, vídeos do Artur em 2026-12-26. Esconder o
+//!   original via `section_visibility` durante a escavação não se
+//!   mostrou confiável no aparelho, nem pedindo uma vez só (v1.0.1),
+//!   então a cópia minerando foi removida na v1.0.2: um bloco limpo
+//!   vale mais que animação duplicada.)
 //! - Ao quebrar: Burst (amassa, encolhe e estoura em lascas cúbicas) ou
 //!   Twirl (gira encolhendo e some), com chips do material e faíscas
 //!   brancas; poucas faíscas também ao minerar.
@@ -34,7 +40,7 @@
 //! Como funciona por dentro (padrões da casa, provados no Bloco Gelatina):
 //! - A cópia é o modelo texturizado de verdade do bloco, desenhado por
 //!   frame com transformação afim via `draw_model_instances`, tamanho
-//!   exato (escala final 1.0) e tinta do bioma. Durante colocar/minerar o
+//!   exato (escala final 1.0) e tinta do bioma. Durante colocar o
 //!   bloco real some da malha (`section_visibility`; a célula de ar
 //!   mirada já fica pré-escondida, então a remontagem da colocação nasce
 //!   sem o bloco parado) e só a cópia girando aparece:
@@ -136,7 +142,7 @@ struct Config {
     mine: bool,
     mine_style: MineStyle,
     mine_speed: f32,
-    /// Força de minerar 0.5–1.5.
+    /// Força do mini-efeito ao minerar 0.5–1.5.
     mine_strength: f32,
     break_: bool,
     break_style: BreakStyle,
@@ -259,14 +265,12 @@ struct Mining {
     breaker: i32,
     pos: [i32; 3],
     state: BlockState,
-    started_ms: u64,
     last_update_ms: u64,
-    /// Último golpe (mudança de estágio de rachadura): o Pulse/Shake
-    /// dispara daqui.
-    hit_ms: u64,
+    /// Último estágio de rachadura visto: mudança = golpe novo, dispara
+    /// o mini-efeito na base. Nenhuma cópia do bloco é desenhada
+    /// minerando (v1.0.2) — o bloco real fica sozinho.
     progress: i32,
     stopped: bool,
-    settled_ms: Option<u64>,
     seed: u64,
 }
 
@@ -446,57 +450,6 @@ fn place_pose(t: f32, style: PlaceStyle, amp: f32, calm: bool) -> Pose {
                     off: [0.0, -0.035 * amp * (std::f32::consts::PI * u).sin() * (1.0 - u), 0.0],
                     ..Pose::IDENTITY
                 }
-            }
-        }
-    }
-}
-
-/// Pose minerando: `hit_age_ms` desde o último golpe, `age_ms` desde o
-/// começo, `env` 1 minerando e caindo a 0 ao assentar.
-fn mine_pose(
-    age_ms: f32,
-    hit_age_ms: f32,
-    progress: i32,
-    style: MineStyle,
-    amp: f32,
-    speed: f32,
-    env: f32,
-) -> Pose {
-    let env = env.clamp(0.0, 1.0);
-    if env <= 0.0 {
-        return Pose::IDENTITY;
-    }
-    let a = amp * env;
-    match style {
-        MineStyle::Pulse => {
-            // Incha a cada golpe e volta; incha um fio mais conforme a
-            // rachadura avança.
-            let bump = (std::f32::consts::PI * (hit_age_ms / 240.0).clamp(0.0, 1.0)).sin();
-            let s = 1.0 + (0.13 * bump + 0.004 * progress.max(0) as f32) * a;
-            Pose {
-                sx: s,
-                sy: 1.0 + 0.09 * bump * a,
-                sz: s,
-                ..Pose::IDENTITY
-            }
-        }
-        MineStyle::Shake => {
-            let decay = (-hit_age_ms / 130.0).exp();
-            let j = decay * (hit_age_ms * 0.085 * speed).sin();
-            Pose {
-                tilt_z: 0.10 * a * j,
-                tilt_x: 0.07 * a * decay * (hit_age_ms * 0.071 * speed + 1.3).sin(),
-                off: [0.045 * a * j, 0.0, 0.03 * a * decay * (hit_age_ms * 0.09).cos()],
-                ..Pose::IDENTITY
-            }
-        }
-        MineStyle::Wobble => {
-            let ph = age_ms * 0.011 * speed;
-            Pose {
-                tilt_z: 0.11 * a * ph.sin(),
-                tilt_x: 0.08 * a * (ph * 0.83 + 0.9).sin(),
-                sy: 1.0 + 0.05 * a * (ph * 2.0).sin(),
-                ..Pose::IDENTITY
             }
         }
     }
@@ -897,17 +850,6 @@ impl Inner {
     }
 }
 
-/// Envelope do assentamento ao soltar a mineração: `None` enquanto deve
-/// continuar (minerando ou keep-alive curto), senão 1→0 em ~300 ms.
-fn mining_env(stopped: bool, silence_ms: f32) -> Option<f32> {
-    let wait = if stopped { 250.0 } else { 1600.0 };
-    if silence_ms <= wait {
-        return None;
-    }
-    let t = (silence_ms - wait) / 300.0;
-    Some(if t >= 1.0 { 0.0 } else { 1.0 - smoothstep(t) })
-}
-
 /// Sincroniza as células escondidas com o que anima agora (perto da
 /// câmera, sem block entity, parceira junto). Quem sai restaura com
 /// prioridade.
@@ -931,7 +873,7 @@ fn sync_hidden(
             (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() <= MAX_DIST - 2.0
         })
     };
-    let mut want = |pos: [i32; 3], state: BlockState, desired: &mut HashSet<[i32; 3]>| {
+    let want = |pos: [i32; 3], state: BlockState, desired: &mut HashSet<[i32; 3]>| {
         if !near(pos) {
             return;
         }
@@ -962,18 +904,6 @@ fn sync_hidden(
             if age < config.place_ms() {
                 want(anim.pos, anim.state, &mut desired);
             }
-        }
-    }
-    if !config.off() && config.mine {
-        for m in &inner.mining {
-            if m.settled_ms.is_some() {
-                continue;
-            }
-            let silence = now.saturating_sub(m.last_update_ms) as f32;
-            if mining_env(m.stopped, silence) == Some(0.0) {
-                continue;
-            }
-            want(m.pos, m.state, &mut desired);
         }
     }
     // Pré-esconde a célula de ar onde o bloco mirado cairia: quando ele
@@ -1277,9 +1207,12 @@ impl Hooks for Mod {
                     m.last_update_ms = now;
                 }
             }
-            // Esconde já: a cópia é o único bloco enquanto minera.
-            inner.hidden.insert(pos);
-            inner.remesh.request_cell(pos, true);
+            // v1.0.2: NÃO esconde nem desenha cópia minerando. O
+            // esconder via section_visibility não assentou no aparelho
+            // durante a escavação do survival (v1.0.0 e v1.0.1, vídeos
+            // do Artur): o bloco real com rachaduras continuava visível
+            // e a cópia deformada desenhava dentro/sobre ele. Sem cópia,
+            // é um bloco só por construção; só o mini-efeito na base.
             let center = [
                 f64::from(pos[0]) + 0.5,
                 f64::from(pos[1]) + 0.5,
@@ -1287,7 +1220,7 @@ impl Hooks for Mod {
             ];
             if let Some(idx) = inner.mining.iter().position(|m| m.pos == pos) {
                 let is_hit = event.progress != inner.mining[idx].progress;
-                if is_hit && config.sparks && inner.delayed.len() < 32 {
+                if is_hit && (config.particle_style != ParticleStyle::Pixel || config.sparks) && inner.delayed.len() < 32 {
                     let seed = inner.mining[idx].seed ^ u64::from(event.progress as u32);
                     inner.delayed.push(Delayed {
                         at_ms: now,
@@ -1297,21 +1230,17 @@ impl Hooks for Mod {
                     });
                 }
                 let m = &mut inner.mining[idx];
-                if is_hit {
-                    m.hit_ms = now;
-                }
                 m.breaker = event.breaker;
                 m.state = state;
                 m.progress = event.progress;
                 m.last_update_ms = now;
                 m.stopped = false;
-                m.settled_ms = None;
             } else {
                 if inner.mining.len() >= MAX_MINING {
                     let idx = inner.mining.iter().position(|m| m.stopped).unwrap_or(0);
                     inner.mining.remove(idx);
                 }
-                if config.sparks && inner.delayed.len() < 32 {
+                if (config.particle_style != ParticleStyle::Pixel || config.sparks) && inner.delayed.len() < 32 {
                     inner.delayed.push(Delayed {
                         at_ms: now,
                         pos: center,
@@ -1323,12 +1252,9 @@ impl Hooks for Mod {
                     breaker: event.breaker,
                     pos,
                     state,
-                    started_ms: now,
                     last_update_ms: now,
-                    hit_ms: now,
                     progress: event.progress,
                     stopped: false,
-                    settled_ms: None,
                     seed: anim_seed(pos, state, Kind::Break)
                         ^ (i64::from(event.breaker) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
                 });
@@ -1569,8 +1495,17 @@ impl Hooks for Mod {
                 0 => emit_ring(host, &keys, d.pos, 0.95, 18, config.particle_style),
                 1 => emit_landing_dust(host, &keys, d.pos, d.seed, config.particle_style),
                 _ => {
+                    // Mini-efeito do golpe na base; o bloco real fica
+                    // sozinho (sem cópia). Estilo/força/velocidade de
+                    // minerar agora dosam este efeito.
+                    let style_scale = match config.mine_style {
+                        MineStyle::Pulse => 1.0,
+                        MineStyle::Shake => 0.8,
+                        MineStyle::Wobble => 1.15,
+                    };
                     if config.particle_style == ParticleStyle::Pixel {
-                        emit_sparks(host, &keys, d.pos, d.seed, 3, config.particle_style);
+                        let n = (3.0 * config.mine_strength * style_scale).round() as usize;
+                        emit_sparks(host, &keys, d.pos, d.seed, n.clamp(1, 6), config.particle_style);
                     } else {
                         let mut inner = self.lock();
                         if inner.bursts.len() >= 16 {
@@ -1580,8 +1515,8 @@ impl Hooks for Mod {
                             center: d.pos,
                             start_ms: now,
                             style: config.particle_style,
-                            scale: 0.44 * config.amp(),
-                            dur_ms: 380.0,
+                            scale: 0.44 * config.amp() * config.mine_strength * style_scale,
+                            dur_ms: 380.0 / config.mine_speed,
                             seed: d.seed,
                         });
                     }
@@ -1682,35 +1617,6 @@ impl Mod {
             });
             inner.anims.clone()
         };
-        let mining: Vec<Mining> = {
-            let mut list = self.lock().mining.clone();
-            if !config.mine {
-                list.clear();
-            } else {
-                list.retain_mut(|m| {
-                    let still_there = match level.and_then(|level| level.block_state(host, m.pos)) {
-                        Some(state) => {
-                            state.block() == m.state.block()
-                                && !keys.replaceable.contains(&state.block())
-                        }
-                        None => level.is_none(),
-                    };
-                    if !still_there {
-                        return false;
-                    }
-                    if let Some(settled) = m.settled_ms {
-                        return now.saturating_sub(settled) < GRACE_MS;
-                    }
-                    let silence = now.saturating_sub(m.last_update_ms) as f32;
-                    if mining_env(m.stopped, silence) == Some(0.0) {
-                        m.settled_ms = Some(now);
-                    }
-                    true
-                });
-            }
-            self.lock().mining = list.clone();
-            list
-        };
         let bursts: Vec<Burst> = {
             let mut inner = self.lock();
             inner
@@ -1718,7 +1624,7 @@ impl Mod {
                 .retain(|b| (now.saturating_sub(b.start_ms) as f32) < b.dur_ms);
             inner.bursts.clone()
         };
-        if anims.is_empty() && mining.is_empty() && bursts.is_empty() {
+        if anims.is_empty() && bursts.is_empty() {
             return;
         }
         draw_bursts(event, &bursts, cam, now, calm);
@@ -1872,43 +1778,6 @@ impl Mod {
                         alpha: frag.alpha,
                     });
                 }
-            }
-        }
-
-        if config.mine {
-            for m in &mining {
-                let state_text = host.block_state_string(m.state).unwrap_or_default();
-                if be_rendered(&state_text) {
-                    continue;
-                }
-                let partner = partner_delta(&state_text).and_then(|delta| {
-                    let ppos = [m.pos[0] + delta[0], m.pos[1] + delta[1], m.pos[2] + delta[2]];
-                    level
-                        .and_then(|level| level.block_state(host, ppos))
-                        .filter(|st| st.block() == m.state.block())
-                        .map(|pstate| (ppos, pstate, delta))
-                });
-                let pose = if m.settled_ms.is_some() {
-                    Pose {
-                        sx: 0.999,
-                        sy: 0.999,
-                        sz: 0.999,
-                        ..Pose::IDENTITY
-                    }
-                } else {
-                    let silence = now.saturating_sub(m.last_update_ms) as f32;
-                    let env = mining_env(m.stopped, silence).unwrap_or(1.0);
-                    mine_pose(
-                        now.saturating_sub(m.started_ms) as f32,
-                        now.saturating_sub(m.hit_ms) as f32,
-                        m.progress,
-                        config.mine_style,
-                        amp * config.mine_strength,
-                        config.mine_speed,
-                        env,
-                    )
-                };
-                push_piece(&mut jobs, m.pos, m.state, pose, partner);
             }
         }
 
@@ -2632,39 +2501,17 @@ mod tests {
     }
 
     #[test]
-    fn mine_styles_react_per_hit_and_settle() {
-        // Pulse incha no meio do golpe e volta.
-        let mid = mine_pose(500.0, 120.0, 4, MineStyle::Pulse, 1.0, 1.0, 1.0);
-        assert!(mid.sx > 1.08, "pulse {}", mid.sx);
-        let after = mine_pose(900.0, 400.0, 4, MineStyle::Pulse, 1.0, 1.0, 1.0);
-        assert!(after.sx < 1.03);
-        // Shake treme logo após o golpe e para depois.
-        let mut shook = false;
-        for age in (0..200).step_by(10) {
-            shook |= mine_pose(0.0, age as f32, 1, MineStyle::Shake, 1.0, 1.0, 1.0)
-                .tilt_z
-                .abs()
-                > 0.03;
-        }
-        assert!(shook);
-        let still = mine_pose(0.0, 900.0, 1, MineStyle::Shake, 1.0, 1.0, 1.0);
-        assert!(still.tilt_z.abs() < 0.005);
-        // Wobble balança em loop.
-        let mut wobbled = false;
-        for age in (0..1200).step_by(40) {
-            wobbled |= mine_pose(age as f32, 0.0, 1, MineStyle::Wobble, 1.0, 1.0, 1.0)
-                .tilt_z
-                .abs()
-                > 0.05;
-        }
-        assert!(wobbled);
-        // Envelope zero = identidade exata.
-        for style in [MineStyle::Pulse, MineStyle::Shake, MineStyle::Wobble] {
-            let p = mine_pose(300.0, 100.0, 5, style, 1.5, 1.0, 0.0);
-            assert!(approx(p.sx, 1.0) && approx(p.tilt_z, 0.0));
-        }
-        assert_eq!(mining_env(false, 100.0), None);
-        assert_eq!(mining_env(true, 5000.0), Some(0.0));
+    fn mining_never_draws_a_copy() {
+        // v1.0.2: minerando não existe pose/cópia do bloco — o bloco
+        // real com rachaduras fica sozinho e só o mini-efeito na base
+        // dispara por golpe. A garantia é estrutural: não há função de
+        // pose de mineração nem célula de mineração no conjunto
+        // escondido (sync_hidden só trata colocar/pré-esconder).
+        // O mini-efeito continua pequeno na base nos três estilos.
+        let (peak, _) = burst_envelope(0.55);
+        let mini_height = BURST_SIZE * 0.44 * peak * BURST_FLAT;
+        assert!(mini_height < 0.3, "mini {mini_height}");
+        assert!(MAX_MINING <= 6);
     }
 
     #[test]
